@@ -23,6 +23,7 @@ ID_RE = re.compile(r'^[a-z0-9_]{0,40}$')
 EMOTE_RE = re.compile(r'^[A-Z0-9_]{0,24}$')
 HASH_RE = re.compile(r'^[0-9a-f]{40}$')
 SOUND_BYTES_PER_MINUTE = 8_000_000
+NPC_RE = re.compile(r'^-?[0-9]{1,10}$')
 MAX_ROOM = 64
 MAX_PER_ROOM = 500
 NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,16}$')
@@ -36,14 +37,14 @@ def mojang_uuid(name, server_id):
             return json.load(r)['id'] if r.status == 200 else None
     except Exception:
         return None
-BURST = 10          # messages a client may send at once
+BURST = 60          # messages a client may send at once
 REFILL = 20.0       # then this many per second
 
 rooms = {}  # room -> {websocket: info}
 
 
 class Info:
-    __slots__ = ('uuid', 'room', 'state', 'emote', 'tokens', 'last', 'bytes', 'since')
+    __slots__ = ('uuid', 'room', 'state', 'emote', 'tokens', 'last', 'bytes', 'since', 'npcs')
 
     def __init__(self):
         self.uuid = None
@@ -53,6 +54,7 @@ class Info:
         self.tokens = float(BURST)
         self.last = time.monotonic()
         self.bytes = 0
+        self.npcs = {}
         self.since = self.last
 
 
@@ -88,7 +90,7 @@ async def handler(ws, args):
             except ValueError:
                 continue
             kind = msg.get('t')
-            if len(raw) > 2048 and kind != 'sfx_data':
+            if len(raw) > 2048 and kind not in ('sfx_data', 'npc'):
                 continue
 
             if kind == 'hello' and info.uuid is None:
@@ -122,6 +124,8 @@ async def handler(ws, args):
                     await send(ws, {'t': 'state', 'uuid': oinfo.uuid, **oinfo.state})
                     if oinfo.emote:
                         await send(ws, {'t': 'emote', 'uuid': oinfo.uuid, 'e': oinfo.emote})
+                    for npc in list(oinfo.npcs.values()):
+                        await send(ws, npc)
                 continue
 
             if info.uuid is None:
@@ -139,6 +143,28 @@ async def handler(ws, args):
                     continue
                 info.emote = e
                 await broadcast(info.room, ws, {'t': 'emote', 'uuid': info.uuid, 'e': e})
+            elif kind in ('npc', 'npc_emote', 'npc_del'):
+                n = str(msg.get('n', ''))
+                if not NPC_RE.match(n):
+                    continue
+                out = {'t': kind, 'uuid': info.uuid, 'n': n}
+                e = str(msg.get('e', ''))
+                if not EMOTE_RE.match(e):
+                    continue
+                if kind == 'npc':
+                    if n not in info.npcs and len(info.npcs) >= 20:
+                        continue
+                    for k, limit in (('name', 16), ('skin', 44000), ('dim', 100), ('x', 32), ('y', 32), ('z', 32), ('yaw', 32)):
+                        out[k] = str(msg.get(k, ''))[:limit]
+                    out['e'] = e
+                    info.npcs[n] = out
+                elif kind == 'npc_emote':
+                    out['e'] = e
+                    if n in info.npcs:
+                        info.npcs[n]['e'] = e
+                else:
+                    info.npcs.pop(n, None)
+                await broadcast(info.room, ws, out)
             elif kind in ('sfx_play', 'sfx_stop', 'sfx_need', 'sfx_data'):
                 sid = str(msg.get('id', ''))
                 if kind != 'sfx_stop' and not HASH_RE.match(sid):
